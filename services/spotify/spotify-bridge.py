@@ -25,6 +25,7 @@ import json
 import os
 import platform
 import secrets
+import shutil
 import signal
 import socket
 import socketserver
@@ -71,6 +72,7 @@ class Files:
         self.pending = os.path.join(config_dir, "webapi-pending.json")
         self.recent = os.path.join(config_dir, "recent.json")
         self.data = os.path.join(config_dir, "soloist")
+        self.data_backup = os.path.join(config_dir, "soloist.backup")
         self.soloist = os.path.join(bin_dir, "soloist")
         for d in (config_dir, bin_dir, cache_dir, self.data):
             os.makedirs(d, exist_ok=True)
@@ -87,6 +89,49 @@ class Files:
         except FileNotFoundError:
             pass
         return values
+
+    # Soloist keeps the Spotify session in its data directory. These files only mean "a Soloist is running".
+    RUNTIME_FILES = ("soloist.pid", "ws.addr", "ws.port")
+
+    def session_files(self, directory):
+        found = []
+        for root, _, names in os.walk(directory):
+            for name in names:
+                if name not in self.RUNTIME_FILES:
+                    found.append(os.path.relpath(os.path.join(root, name), directory))
+        return sorted(found)
+
+    # Nothing runs Soloist when this is called, so any pid / address file is left over from a power cut
+    def clear_runtime_files(self):
+        for name in self.RUNTIME_FILES:
+            try:
+                os.remove(os.path.join(self.data, name))
+                log("removed stale %s" % name)
+            except OSError:
+                pass
+
+    # A copy of the session taken once the account is connected, put back if the data directory comes up empty
+    def backup_session(self):
+        try:
+            if not self.session_files(self.data):
+                return
+            tmp = self.data_backup + ".new"
+            shutil.rmtree(tmp, ignore_errors=True)
+            shutil.copytree(self.data, tmp, ignore=shutil.ignore_patterns(*self.RUNTIME_FILES))
+            shutil.rmtree(self.data_backup, ignore_errors=True)
+            os.rename(tmp, self.data_backup)
+            log("saved a copy of the Spotify session")
+        except OSError as e:
+            log("could not save the Spotify session: %s" % e)
+
+    def restore_session(self):
+        if self.session_files(self.data) or not os.path.isdir(self.data_backup):
+            return
+        try:
+            shutil.copytree(self.data_backup, self.data, dirs_exist_ok=True)
+            log("the Spotify session was missing, put the saved copy back")
+        except OSError as e:
+            log("could not put the saved Spotify session back: %s" % e)
 
     def write_conf(self, key, value):
         lines, found = [], False
@@ -273,6 +318,7 @@ class Soloist:
         self.wake = threading.Event()
         self.stopping = False
         self.quick_failures = 0
+        self.started = time.time()
 
     def api_key(self):
         return self.files.read_conf().get("SOLOIST_API_KEY", "")
@@ -347,6 +393,18 @@ class Soloist:
             except subprocess.TimeoutExpired:
                 proc.kill()
 
+    def wait_for_network(self):
+        waited = 0
+        while not self.stopping and waited < 90:
+            try:
+                socket.create_connection(("accounts.spotify.com", 443), 5).close()
+                break
+            except OSError:
+                waited += 3
+                time.sleep(3)
+        if waited:
+            log("waited %d s for the network" % waited)
+
     def run(self):
         while not self.stopping:
             self.wake.clear()
@@ -364,6 +422,15 @@ class Soloist:
                 self.wake.wait(60)
                 continue
 
+            # Soloist restores the session through Spotify : wait for the network (at most 90 s)
+            self.wait_for_network()
+            if self.stopping:
+                break
+
+            self.files.clear_runtime_files()
+            self.files.restore_session()
+            log("Spotify session files at start: %s" % (", ".join(self.files.session_files(self.files.data)) or "none"))
+
             env = dict(os.environ)
             env.setdefault("XDG_RUNTIME_DIR", "/var/run")  # Batocera's PipeWire and PulseAudio sockets
             command = [self.files.soloist, "--device-name", self.device_name(), "--api-key", key,
@@ -372,6 +439,7 @@ class Soloist:
 
             log("starting Soloist as \"%s\"" % self.device_name())
             started = time.time()
+            self.started = started
             self.proc = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=sys.stdout, stderr=subprocess.STDOUT)
             self.running = True
             code = self.proc.wait()
@@ -486,8 +554,9 @@ class Player:
                 was_logged_in = self.auth.get("logged_in")
                 self.auth = body
                 if body.get("logged_in") and not was_logged_in:
-                    log("Spotify account connected")
+                    log("Spotify account connected (%d s after Soloist started)" % (time.time() - self.soloist.started))
                     self.send("get_state")
+                    threading.Timer(15, self.files.backup_session).start()
             elif kind == "playback_state":
                 self.state = dict(body)
             elif kind == "track_changed":

@@ -89,7 +89,7 @@ status() {
 # The API key stays.
 unlink() {
 	stop
-	rm -rf "$CONFIG/soloist" "$CONFIG/webapi.json" "$CONFIG/webapi-pending.json" "$CONFIG/recent.json"
+	rm -rf "$CONFIG/soloist" "$CONFIG/soloist.backup" "$CONFIG/webapi.json" "$CONFIG/webapi-pending.json" "$CONFIG/recent.json"
 	start
 }
 
