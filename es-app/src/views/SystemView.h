@@ -113,6 +113,8 @@ private:
 	void	 switchToFreeview();
 	void	 launchBatohot();
 	bool	 inputRow(InputConfig* config, Input input);
+	void	 updateEqualiser();
+	std::map<GuiComponent*, Vector3f> mEqBase;
 	void	 updateMusicBindings(bool force = false);
 	void	 updateTimeBindings(bool force = false);
 	void	 openMusicScreen();

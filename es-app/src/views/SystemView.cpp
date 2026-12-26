@@ -32,6 +32,7 @@
 #include "watchers/NetworkStateWatcher.h"
 #include "streaming/MusicService.h"
 #include "streaming/NowPlaying.h"
+#include "streaming/AudioLevels.h"
 #include "guis/GuiMusicPlayer.h"
 #include "guis/GuiBatEq.h"
 #include "utils/Platform.h"
@@ -841,6 +842,59 @@ void SystemView::openMusicScreen()
 	GuiMusicPlayer::show(mWindow, NowPlaying::getMusicScreenService());
 }
 
+// The equaliser's bars (extras widgeteqBar1..9) follow the loudness of the music's frequency bands instead of
+// their own loop. They keep their bottom edge : their height grows by up to 3.8 % of the screen. If the audio
+// can't be captured, or no music plays, the theme's own animation (or flat bars) shows as before.
+void SystemView::updateEqualiser()
+{
+	if (!Settings::getInstance()->getBool("espro.eq.reactive") || !NowPlaying::barShown)
+		return;
+
+	int cursor = mCarousel.getCursorIndex();
+	if (cursor < 0 || cursor >= mEntries.size())
+		return;
+
+	std::vector<std::pair<GuiComponent*, int>> bars;
+	for (auto extra : mEntries[cursor].backgroundExtras)
+	{
+		const std::string& tag = extra->getTag();
+		if (tag.size() == 13 && tag.compare(0, 12, "widgeteqBar") == 0 && tag[12] >= '1' && tag[12] <= '9')
+			bars.push_back(std::make_pair(extra, tag[12] - '1'));
+	}
+
+	if (bars.empty() || !NowPlaying::get().playing)
+		return;
+
+	AudioLevels::request();
+	if (!AudioLevels::isLive())
+		return;
+
+	float screenH = (float)Renderer::getScreenHeight();
+	for (auto& bar : bars)
+	{
+		auto extra = bar.first;
+		// The rest height and bottom edge are those of the flat copy, which the theme doesn't animate
+		auto it = mEqBase.find(extra);
+		if (it == mEqBase.end())
+		{
+			auto pos = extra->getPosition();
+			auto size = extra->getSize();
+			float restH = size.y();
+			for (auto flat : mEntries[cursor].backgroundExtras)
+				if (flat->getTag() == extra->getTag() + "Flat")
+					restH = flat->getSize().y(), pos = flat->getPosition();
+			it = mEqBase.insert(std::make_pair(extra, Vector3f(pos.y(), restH, 0))).first;
+		}
+
+		float restY = it->second.x(), restH = it->second.y();
+		float h = restH + AudioLevels::get(bar.second) * 0.038f * screenH;
+		auto size = extra->getSize();
+		auto pos = extra->getPosition();
+		extra->setSize(size.x(), h);
+		extra->setPosition(pos.x(), restY + restH - h);
+	}
+}
+
 // Only the components showing {music:...} : the rest of the extras don't change with the music
 void SystemView::updateMusicBindings(bool force)
 {
@@ -1033,6 +1087,8 @@ void SystemView::update(int deltaTime)
 	for (auto& entry : mEntries)
 		for (auto extra : entry.backgroundExtras)
 			extra->update(deltaTime);
+
+	updateEqualiser();
 
 	GuiComponent::update(deltaTime);
 
